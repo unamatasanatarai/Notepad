@@ -44,6 +44,7 @@ let dimmedTextColor = NSColor(name: nil) { appearance in
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var restoringSession = false
+    private var openedOnLaunch: [URL] = []
     private var lastQuitRequest = Date.distantPast
     private lazy var settingsWindowController = SettingsWindowController()
 
@@ -67,7 +68,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         group.notify(queue: .main) { [self] in
             restoringSession = false
             if documentController.documents.isEmpty { documentController.newDocument(nil) }
+            if let doc = openedOnLaunch.reversed().lazy.compactMap({ documentController.document(for: $0.resolvingSymlinksInPath()) }).first {
+                doc.showWindows()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            openedOnLaunch.removeAll()
         }
+    }
+
+    /// Files opened from outside (Finder, Dock, `open -a`, ...) must become the active tab and focus the app,
+    /// even when a session restore is finishing concurrently on launch.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if restoringSession {
+            openedOnLaunch.append(contentsOf: urls)
+        }
+        for url in urls {
+            documentController.open(url)
+        }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
@@ -522,6 +541,7 @@ final class TextDocument: NSDocument {
     override func showWindows() {
         if host == nil { EditorWindowController.front.add(self) }
         host?.select(host?.pane(for: self))
+        if host?.window?.isMiniaturized == true { host?.window?.deminiaturize(nil) }
         host?.showWindow(nil)
     }
 

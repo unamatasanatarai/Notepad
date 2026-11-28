@@ -90,6 +90,59 @@ public enum AppDelegateAndSettingsTests {
             try expect(documentController.documents[0].fileURL == nil, "an untitled document")
         }
 
+        testRunner("AppDelegate opening a file from outside focuses its tab when other tabs are open") {
+            let dir = try TestSupport.temporaryDirectory()
+            let a = try TestSupport.writeFile("A", named: "a.txt", in: dir)
+            let b = try TestSupport.writeFile("B", named: "b.txt", in: dir)
+            let c = try TestSupport.writeFile("C", named: "c.txt", in: dir)
+            let delegate = launchedDelegate()
+            delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+
+            documentController.open(a)
+            try expect(TestSupport.spin { documentController.document(for: a) != nil })
+            documentController.open(b)
+            try expect(TestSupport.spin { documentController.document(for: b) != nil })
+            let docA = try unwrap(documentController.document(for: a) as? TextDocument)
+            let docB = try unwrap(documentController.document(for: b) as? TextDocument)
+            let host = try unwrap(docA.host)
+            try expect(host.selectedPane?.document === docB, "b is initially the active tab")
+
+            // Re-opening an already-open file from outside selects its tab and focuses its editor.
+            delegate.application(NSApp, open: [a])
+            try expect(TestSupport.spin { host.selectedPane?.document === docA }, "a becomes the active tab")
+            try expect(host.window?.firstResponder === host.pane(for: docA)?.textView, "a's editor is focused")
+
+            // Opening a new file from outside selects its tab and focuses its editor.
+            delegate.application(NSApp, open: [c])
+            try expect(TestSupport.spin {
+                guard let docC = documentController.document(for: c) as? TextDocument else { return false }
+                return host.selectedPane?.document === docC
+            }, "c becomes the active tab")
+            let docC = try unwrap(documentController.document(for: c) as? TextDocument)
+            try expect(host.window?.firstResponder === host.pane(for: docC)?.textView, "c's editor is focused")
+        }
+
+        testRunner("AppDelegate opening a file from outside keeps its tab active after session restore") {
+            let dir = try TestSupport.temporaryDirectory()
+            let a = try TestSupport.writeFile("A", named: "a.txt", in: dir)
+            let b = try TestSupport.writeFile("B", named: "b.txt", in: dir)
+            let c = try TestSupport.writeFile("C", named: "c.txt", in: dir)
+            let external = try TestSupport.writeFile("External", named: "external.txt", in: dir)
+            defaults.set([a.path, b.path, c.path], forKey: Pref.sessionFiles)
+
+            let delegate = launchedDelegate()
+            delegate.application(NSApp, open: [external])
+            delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+            try expect(TestSupport.spin {
+                delegate.applicationShouldOpenUntitledFile(NSApp)
+                    && documentController.document(for: external) != nil
+            }, "restoring and external open finish")
+            let docExt = try unwrap(documentController.document(for: external) as? TextDocument)
+            let host = try unwrap(docExt.host)
+            try expect(host.selectedPane?.document === docExt, "the externally opened file is the active tab")
+            try expect(host.window?.firstResponder === host.pane(for: docExt)?.textView, "its editor is focused")
+        }
+
         testRunner("AppDelegate saves open files, in window and tab order, as the session on quit") {
             let delegate = launchedDelegate()
             let first = try makeFileDocument("1", named: "first.txt")

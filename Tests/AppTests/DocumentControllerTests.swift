@@ -92,6 +92,21 @@ public enum DocumentControllerTests {
             try expect(TestSupport.spin { TestSupport.presentedErrors.count == 2 }, "a directory is reported")
         }
 
+        testRunner("DocumentController.open selects an already-open document's tab") {
+            let dir = try TestSupport.temporaryDirectory()
+            let fileA = try TestSupport.writeFile("A", named: "a.txt", in: dir)
+            let fileB = try TestSupport.writeFile("B", named: "b.txt", in: dir)
+            let (rawA, _) = try open(fileA, display: true)
+            let (rawB, _) = try open(fileB, display: true)
+            let docA = try unwrap(rawA as? TextDocument)
+            let docB = try unwrap(rawB as? TextDocument)
+            let host = try unwrap(docA.host)
+            try expect(host.selectedPane?.document === docB)
+
+            documentController.open(fileA)
+            try expect(TestSupport.spin { host.selectedPane?.document === docA }, "re-opening selects its tab")
+        }
+
         testRunner("DocumentController warns about files over 50 MB, by default") {
             try expectEqual(DocumentController().largeFileWarningSize, 50_000_000)
             // A sparse file: the real size, without writing 50 MB to disk.
