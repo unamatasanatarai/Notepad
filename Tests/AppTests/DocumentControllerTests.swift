@@ -107,6 +107,23 @@ public enum DocumentControllerTests {
             try expect(TestSupport.spin { host.selectedPane?.document === docA }, "re-opening selects its tab")
         }
 
+        testRunner("DocumentController shows files opened together in the order given, the last one active") {
+            let dir = try TestSupport.temporaryDirectory()
+            // A large first file finishes reading after the small ones; it still gets the first tab.
+            let big = try TestSupport.writeFile(String(repeating: "line of text\n", count: 200_000), named: "big.txt", in: dir)
+            let small = try (1...5).map { try TestSupport.writeFile("\($0)", named: "f\($0).txt", in: dir) }
+            let urls = [big] + small + [small[1]]   // re-opening an earlier file at the end makes it active again
+            var completed = 0
+            for url in urls {
+                documentController.openDocument(withContentsOf: url, display: true) { _, _, _ in completed += 1 }
+            }
+            try expect(TestSupport.spin(timeout: 10) { completed == urls.count }, "all opens complete")
+            let host = try unwrap((documentController.document(for: big) as? TextDocument)?.host)
+            let names = host.panes.compactMap { $0.document.fileURL?.lastPathComponent }
+            try expectEqual(names, ([big] + small).map { $0.lastPathComponent }, "tabs follow the order given")
+            try expect(host.selectedPane?.document.fileURL?.lastPathComponent == "f2.txt", "the last file given is active")
+        }
+
         testRunner("DocumentController warns about files over 50 MB, by default") {
             try expectEqual(DocumentController().largeFileWarningSize, 50_000_000)
             // A sparse file: the real size, without writing 50 MB to disk.

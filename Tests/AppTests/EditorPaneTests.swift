@@ -466,5 +466,20 @@ public enum EditorPaneTests {
             try answer("3", button: "Go")
             try expectEqual(pane.textView.selectedRange().location, 14)
         }
+
+        testRunner("EditorPane match status and wrap-around navigation over a match list") {
+            let matches = [NSRange(location: 2, length: 2), NSRange(location: 8, length: 2)]
+            try expectEqual(EditorPane.matchStatus([], selection: NSRange(location: 0, length: 0), complete: true), "No matches")
+            try expectEqual(EditorPane.matchStatus(matches, selection: matches[1], complete: true), "2 of 2")
+            try expectEqual(EditorPane.matchStatus(matches, selection: matches[1], complete: false), "2 of 2+")
+            try expectEqual(EditorPane.matchStatus(matches, selection: NSRange(location: 5, length: 0), complete: false), "2+ matches")
+            try expectEqual(EditorPane.matchStatus([matches[0]], selection: NSRange(location: 5, length: 0), complete: true), "1 match")
+
+            try expectEqual(EditorPane.adjacentMatch(in: [], forward: true, from: NSRange(location: 0, length: 0)), nil)
+            try expectEqual(EditorPane.adjacentMatch(in: matches, forward: true, from: matches[0]), matches[1])
+            try expectEqual(EditorPane.adjacentMatch(in: matches, forward: true, from: matches[1]), matches[0], "wraps to the first")
+            try expectEqual(EditorPane.adjacentMatch(in: matches, forward: false, from: matches[1]), matches[0])
+            try expectEqual(EditorPane.adjacentMatch(in: matches, forward: false, from: matches[0]), matches[1], "wraps to the last")
+        }
     }
 }

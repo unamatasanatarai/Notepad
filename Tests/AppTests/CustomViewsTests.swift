@@ -574,5 +574,15 @@ public enum CustomViewsTests {
 
             _ = render(width: 400, height: 32) { searchBar.draw(NSRect(x: 0, y: 0, width: 400, height: 32)) }
         }
+
+        testRunner("lastIndex(atOrBefore:) finds the line containing an offset") {
+            let starts = [0, 5, 9, 9, 20]
+            try expectEqual(starts.lastIndex(atOrBefore: 0), 0)
+            try expectEqual(starts.lastIndex(atOrBefore: 4), 0)
+            try expectEqual(starts.lastIndex(atOrBefore: 5), 1)
+            try expectEqual(starts.lastIndex(atOrBefore: 9), 3)
+            try expectEqual(starts.lastIndex(atOrBefore: 100), 4)
+            try expectEqual([0].lastIndex(atOrBefore: 3), 0)
+        }
     }
 }

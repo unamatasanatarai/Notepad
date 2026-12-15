@@ -108,12 +108,12 @@ public enum AppDelegateAndSettingsTests {
             try expect(host.selectedPane?.document === docB, "b is initially the active tab")
 
             // Re-opening an already-open file from outside selects its tab and focuses its editor.
-            delegate.application(NSApp, open: [a])
+            documentController.open(a)
             try expect(TestSupport.spin { host.selectedPane?.document === docA }, "a becomes the active tab")
             try expect(host.window?.firstResponder === host.pane(for: docA)?.textView, "a's editor is focused")
 
             // Opening a new file from outside selects its tab and focuses its editor.
-            delegate.application(NSApp, open: [c])
+            documentController.open(c)
             try expect(TestSupport.spin {
                 guard let docC = documentController.document(for: c) as? TextDocument else { return false }
                 return host.selectedPane?.document === docC
@@ -131,7 +131,7 @@ public enum AppDelegateAndSettingsTests {
             defaults.set([a.path, b.path, c.path], forKey: Pref.sessionFiles)
 
             let delegate = launchedDelegate()
-            delegate.application(NSApp, open: [external])
+            documentController.open(external)
             delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
             try expect(TestSupport.spin {
                 delegate.applicationShouldOpenUntitledFile(NSApp)
@@ -141,6 +141,27 @@ public enum AppDelegateAndSettingsTests {
             let host = try unwrap(docExt.host)
             try expect(host.selectedPane?.document === docExt, "the externally opened file is the active tab")
             try expect(host.window?.firstResponder === host.pane(for: docExt)?.textView, "its editor is focused")
+        }
+
+        testRunner("AppDelegate restore keeps a file opened mid-restore active, and session tabs in saved order") {
+            let dir = try TestSupport.temporaryDirectory()
+            let session = try (1...6).map { try TestSupport.writeFile("\($0)", named: "s\($0).txt", in: dir) }
+            let external = try TestSupport.writeFile("External", named: "external.txt", in: dir)
+            defaults.set(session.map { $0.path }, forKey: Pref.sessionFiles)
+
+            let delegate = launchedDelegate()
+            delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+            documentController.open(external)   // AppKit delivers launch arguments here, while the restore runs
+            try expect(TestSupport.spin {
+                delegate.applicationShouldOpenUntitledFile(NSApp)
+                    && documentController.document(for: external) != nil
+            }, "restoring and external open finish")
+            let docExt = try unwrap(documentController.document(for: external) as? TextDocument)
+            let host = try unwrap(docExt.host)
+            try expect(host.selectedPane?.document === docExt, "the externally opened file is the active tab")
+            try expect(host.window?.firstResponder === host.pane(for: docExt)?.textView, "its editor is focused")
+            let restoredOrder = host.panes.compactMap { $0.document.fileURL?.lastPathComponent }.filter { $0 != "external.txt" }
+            try expectEqual(restoredOrder, session.map { $0.lastPathComponent }, "session tabs keep their saved order")
         }
 
         testRunner("AppDelegate saves open files, in window and tab order, as the session on quit") {

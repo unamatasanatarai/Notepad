@@ -547,5 +547,39 @@ public enum TextDocumentTests {
             try expectEqual(shouldClose, true)
             try expect(!doc.isDocumentEdited)
         }
+
+        testRunner("TextDocument lossy save alert names the document and lists the warnings") {
+            let doc = TextDocument()
+            let alert = TextDocument.lossySaveAlert(for: doc, warnings: ["one", "two"])
+            try expect(alert.messageText.contains(doc.displayName ?? "?"), alert.messageText)
+            try expectEqual(alert.informativeText, "one\n\ntwo")
+            try expectEqual(alert.buttons.map { $0.title }, ["Save", "Cancel"])
+        }
+
+        testRunner("TextDocument.openError maps errno to file read errors") {
+            let url = URL(fileURLWithPath: "/x")
+            try expectEqual(TextDocument.openError(ENOENT, url: url).code, .fileReadNoSuchFile)
+            try expectEqual(TextDocument.openError(EACCES, url: url).code, .fileReadNoPermission)
+            try expectEqual(TextDocument.openError(EPERM, url: url).code, .fileReadNoPermission)
+            let other = TextDocument.openError(EIO, url: url)
+            try expectEqual(other.code, .fileReadUnknown)
+            try expectEqual((other.userInfo[NSUnderlyingErrorKey] as? POSIXError)?.code, .EIO)
+        }
+
+        testRunner("TextDocument counts UTF-16 line breaks across chunk boundaries") {
+            let counts = TextDocument.lineEndingCounts(("a\r\nb\nc\rd\r\r\n" + String(repeating: "x", count: 65_535) + "\r\ny\r") as NSString)
+            try expectEqual(counts, LineEndingCounts(lf: 1, crlf: 3, cr: 3))
+            let split = TextDocument.lineEndingCounts((String(repeating: "x", count: 65_535) + "\r\n") as NSString)
+            try expectEqual(split, LineEndingCounts(lf: 0, crlf: 1, cr: 0), "a CRLF split between chunks")
+        }
+
+        testRunner("TextDocument.decodeFile flags NUL bytes and non-round-tripping text as binary, but not UTF-16") {
+            try expect(TextDocument.decodeFile(Data([0x61, 0x00, 0x62])).isBinary)
+            try expect(!TextDocument.decodeFile(Data("a\r\nb".utf8)).isBinary)
+            let utf16 = TextDocument.decodeFile(Data([0xFF, 0xFE, 0x61, 0x00, 0x0D, 0x00, 0x0A, 0x00]))
+            try expect(!utf16.isBinary)
+            try expectEqual(utf16.text, "a\n")
+            try expectEqual(utf16.counts, LineEndingCounts(lf: 0, crlf: 1, cr: 0))
+        }
     }
 }

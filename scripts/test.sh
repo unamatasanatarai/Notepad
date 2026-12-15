@@ -45,8 +45,16 @@ if [[ ${#tests[@]} -eq 0 ]]; then
     exit 1
 fi
 
+# COVERAGE=1 instruments the build and writes an llvm-cov export to .crap/coverage.json (read by `crap`).
+coverage="${COVERAGE:-0}"
+coverage_flags=()
+if [[ "$coverage" == "1" ]]; then
+    coverage_flags=(-profile-generate -profile-coverage-mapping)
+    export LLVM_PROFILE_FILE="${work_dir}/default.profraw"
+fi
+
 printf '%s\n' "Compiling unit test suite..."
-swiftc -sdk "$sdk_path" -Onone \
+swiftc -sdk "$sdk_path" -Onone ${coverage_flags[@]+"${coverage_flags[@]}"} \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$test_plist" \
     "${sources[@]}" \
     "${tests[@]}" \
@@ -57,6 +65,18 @@ TEST_BUNDLE_ID="$test_bundle_id" "$test_bin" "$@" || test_status=$?
 
 # Drop the defaults domain the run wrote to.
 defaults delete "$test_bundle_id" >/dev/null 2>&1 || true
+
+if [[ "$coverage" == "1" ]]; then
+    if [[ ! -f "$LLVM_PROFILE_FILE" ]]; then
+        printf '%s\n' "Error: test run produced no coverage profile" >&2
+        exit 1
+    fi
+    mkdir -p .crap
+    xcrun llvm-profdata merge -sparse "$LLVM_PROFILE_FILE" -o "${work_dir}/default.profdata"
+    xcrun llvm-cov export -format=text -instr-profile "${work_dir}/default.profdata" "$test_bin" > .crap/coverage.json.tmp
+    mv .crap/coverage.json.tmp .crap/coverage.json
+    printf '%s\n' "Coverage written to .crap/coverage.json"
+fi
 
 if [[ "$test_status" -ne 0 ]]; then
     printf '%s\n' "Error: Swift unit tests failed with status ${test_status}" >&2

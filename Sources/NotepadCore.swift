@@ -40,11 +40,98 @@ let dimmedTextColor = NSColor(name: nil) { appearance in
     return appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.18) : NSColor(white: 0, alpha: 0.18)
 }
 
+// MARK: - Command Line Tool
+
+/// The `notepad` terminal command: a standalone copy of the script template shipped in the app (Resources/bin/notepad)
+/// with the bundle identifier filled in. Written by the app, the copy carries no download quarantine, so Gatekeeper
+/// does not block it the way it blocks running a script inside an unapproved downloaded app, and it finds the app
+/// by identifier wherever the app is moved.
+enum CommandLineTool {
+    static let defaultURL = URL(fileURLWithPath: "/usr/local/bin/notepad")
+    /// A line only this command has, telling it apart from an unrelated program with the same name.
+    static let marker = "# notepad: the Notepad terminal command."
+    /// Replaceable so tests can use the repository's template.
+    static var templateURL = Bundle.main.url(forResource: "notepad", withExtension: nil, subdirectory: "bin")
+
+    enum Failure: LocalizedError {
+        case missingTemplate
+        case administrator(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .missingTemplate: return "The command line tool is missing from the app. Reinstall Notepad and try again."
+            case .administrator(let message): return "The command line tool could not be installed: \(message)"
+            }
+        }
+    }
+
+    static func script(bundleID: String) throws -> String {
+        guard let url = templateURL, let template = try? String(contentsOf: url, encoding: .utf8), template.contains(marker) else {
+            throw Failure.missingTemplate
+        }
+        return template.replacingOccurrences(of: "@BUNDLE_ID@", with: bundleID)
+    }
+
+    /// Whether `url` holds some other program (following a symlink, such as one an older `make cli` made).
+    /// Nothing there, or a dangling link, is not.
+    static func isForeign(_ url: URL) -> Bool {
+        let target = url.resolvingSymlinksInPath()
+        guard FileManager.default.fileExists(atPath: target.path) else { return false }
+        guard let content = try? String(contentsOf: target, encoding: .utf8) else { return true }
+        return !content.contains(marker)
+    }
+
+    /// Writes the command to `destination`, replacing what is there. When its folder is missing or not writable
+    /// (/usr/local/bin is owned by root on a fresh Mac), `privileged` runs the copy as administrator.
+    static func install(at destination: URL = defaultURL, bundleID: String,
+                        privileged: (String) throws -> Void = runAsAdministrator) throws {
+        let fileManager = FileManager.default
+        let staged = fileManager.temporaryDirectory.appendingPathComponent("notepad-\(UUID().uuidString)")
+        try script(bundleID: bundleID).write(to: staged, atomically: true, encoding: .utf8)
+        defer { try? fileManager.removeItem(at: staged) }
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staged.path)
+
+        let folder = destination.deletingLastPathComponent()
+        if fileManager.isWritableFile(atPath: folder.path) {
+            if (try? fileManager.attributesOfItem(atPath: destination.path)) != nil {   // also a symlink, dangling or not
+                try fileManager.removeItem(at: destination)
+            }
+            try fileManager.copyItem(at: staged, to: destination)
+        } else {
+            let (dir, source, target) = (shellQuoted(folder.path), shellQuoted(staged.path), shellQuoted(destination.path))
+            try privileged("mkdir -p \(dir) && rm -f \(target) && install -m 755 \(source) \(target)")
+        }
+    }
+
+    static func shellQuoted(_ string: String) -> String {
+        return "'" + string.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Runs a shell command after the standard administrator password prompt. Cancelling it throws userCancelled.
+    static func runAsAdministrator(_ command: String) throws {
+        var error: NSDictionary?
+        NSAppleScript(source: administratorScript(command))?.executeAndReturnError(&error)
+        try throwIfFailed(error)
+    }
+
+    /// The AppleScript that runs `command` as administrator.
+    static func administratorScript(_ command: String) -> String {
+        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        return "do shell script \"\(escaped)\" with administrator privileges"
+    }
+
+    /// Turns an AppleScript error dictionary into an error: userCancelled for a cancelled password prompt.
+    static func throwIfFailed(_ error: NSDictionary?) throws {
+        guard let error = error else { return }
+        if (error[NSAppleScript.errorNumber] as? Int) == -128 { throw CocoaError(.userCancelled) }
+        throw Failure.administrator(error[NSAppleScript.errorMessage] as? String ?? "unknown error")
+    }
+}
+
 // MARK: - Main Application Delegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var restoringSession = false
-    private var openedOnLaunch: [URL] = []
     private var lastQuitRequest = Date.distantPast
     private lazy var settingsWindowController = SettingsWindowController()
 
@@ -54,39 +141,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         applyAppearance()
         NotificationCenter.default.addObserver(self, selector: #selector(applyAppearance), name: UserDefaults.didChangeNotification, object: nil)
         restoringSession = defaults.bool(forKey: Pref.restoreSession) && !sessionFiles.isEmpty
+        // Command-line arguments are opened before applicationDidFinishLaunching, so recording starts here.
+        if restoringSession { documentController.displayedDuringRestore = [] }
     }
 
+    /// Restores the session's files as tabs in their saved order. Files opened from outside meanwhile (Finder, Dock,
+    /// `open`, command-line arguments) end up as the active tab. AppKit hands those straight to the document controller
+    /// (a document-based app's delegate never gets `application(_:open:)`), and they can finish opening before or
+    /// after the session's files, so the restore records them and selects the last one when it is done.
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard restoringSession else { return }
         let group = DispatchGroup()
-        for path in sessionFiles {
+        var restored = [NSDocument?](repeating: nil, count: sessionFiles.count)
+        for (index, path) in sessionFiles.enumerated() {
             group.enter()
-            documentController.openDocument(withContentsOf: URL(fileURLWithPath: path), display: true) { _, _, _ in
+            documentController.openDocument(withContentsOf: URL(fileURLWithPath: path), display: false) { document, _, _ in
+                restored[index] = document
                 group.leave()
             }
         }
         group.notify(queue: .main) { [self] in
             restoringSession = false
+            let opened = documentController.displayedDuringRestore ?? []
+            documentController.displayedDuringRestore = nil
+            restored.compactMap { $0 }.forEach { $0.showWindows() }
             if documentController.documents.isEmpty { documentController.newDocument(nil) }
-            if let doc = openedOnLaunch.reversed().lazy.compactMap({ documentController.document(for: $0.resolvingSymlinksInPath()) }).first {
-                doc.showWindows()
+            if let document = opened.last(where: { documentController.documents.contains($0) }) {
+                document.showWindows()
                 NSApp.activate(ignoringOtherApps: true)
             }
-            openedOnLaunch.removeAll()
         }
-    }
-
-    /// Files opened from outside (Finder, Dock, `open -a`, ...) must become the active tab and focus the app,
-    /// even when a session restore is finishing concurrently on launch.
-    func application(_ application: NSApplication, open urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        if restoringSession {
-            openedOnLaunch.append(contentsOf: urls)
-        }
-        for url in urls {
-            documentController.open(url)
-        }
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
@@ -211,6 +295,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         settingsWindowController.showWindow(sender)
     }
 
+    /// Shows an app-modal alert; replaceable so tests are not blocked by it.
+    var runAlert: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
+    /// Reports a failed install; replaceable so tests are not blocked by an app-modal alert.
+    var errorPresenter: (Error) -> Void = { NSApp.presentError($0) }
+
+    @objc func installCommandLineTool(_ sender: Any?) {
+        installCommandLineTool(at: CommandLineTool.defaultURL, bundleID: Bundle.main.bundleIdentifier ?? "")
+    }
+
+    /// Installs the command at `destination`, asking first when another program is there.
+    func installCommandLineTool(at destination: URL, bundleID: String,
+                                privileged: (String) throws -> Void = CommandLineTool.runAsAdministrator) {
+        guard !CommandLineTool.isForeign(destination) || confirmReplacingCommand(at: destination) else { return }
+        do {
+            try CommandLineTool.install(at: destination, bundleID: bundleID, privileged: privileged)
+        } catch {
+            // Cancelling the administrator password prompt is not an error to report.
+            if (error as? CocoaError)?.code != .userCancelled { errorPresenter(error) }
+            return
+        }
+        let done = NSAlert()
+        done.messageText = "The “notepad” command is installed"
+        done.informativeText = "Open files from Terminal, as tabs in the order given:\n\nnotepad file1 file2 …\n\nInstalled at \(destination.path)."
+        _ = runAlert(done)
+    }
+
+    private func confirmReplacingCommand(at destination: URL) -> Bool {
+        let confirm = NSAlert()
+        confirm.messageText = "Replace the existing “notepad” command?"
+        confirm.informativeText = "\(destination.path) is another program, not Notepad's command line tool."
+        confirm.addButton(withTitle: "Replace")
+        confirm.addButton(withTitle: "Cancel")
+        return runAlert(confirm) == .alertFirstButtonReturn
+    }
+
     @objc func toggleLineNumbers(_ sender: Any?) {
         defaults.set(!defaults.bool(forKey: Pref.showLineNumbers), forKey: Pref.showLineNumbers)
     }
@@ -286,6 +405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("About Notepad", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
             .separator(),
             item("Settings…", #selector(showSettings(_:)), ","),
+            item("Install Command Line Tool…", #selector(installCommandLineTool(_:))),
             .separator(),
             servicesMenu,
             .separator(),
@@ -402,8 +522,45 @@ final class DocumentController: NSDocumentController {
             completionHandler(nil, false, CocoaError(.userCancelled))
             return
         }
-        super.openDocument(withContentsOf: target, display: displayDocument, completionHandler: completionHandler)
+        guard displayDocument else {
+            super.openDocument(withContentsOf: target, display: false, completionHandler: completionHandler)
+            return
+        }
+        let request = DisplayRequest(completionHandler)
+        displayQueue.append(request)
+        super.openDocument(withContentsOf: target, display: false) { [weak self] document, alreadyOpen, error in
+            request.result = (document, alreadyOpen, error)
+            self?.showFinishedRequests()
+        }
     }
+
+    /// A document opened for display, waiting for the ones requested before it.
+    private final class DisplayRequest {
+        let completionHandler: (NSDocument?, Bool, Error?) -> Void
+        var result: (NSDocument?, Bool, Error?)?
+        init(_ completionHandler: @escaping (NSDocument?, Bool, Error?) -> Void) { self.completionHandler = completionHandler }
+    }
+
+    /// Files finish reading in any order; they are shown in the order they were asked for, so several files opened
+    /// at once (`notepad a b c`, a multi-file drop or Open panel selection) get tabs in that order, the last one active.
+    private var displayQueue: [DisplayRequest] = []
+
+    private func showFinishedRequests() {
+        while let request = displayQueue.first, let (document, alreadyOpen, error) = request.result {
+            displayQueue.removeFirst()
+            if let document = document {
+                document.showWindows()
+                displayedDuringRestore?.append(document)
+                // Files opened from outside (the `notepad` command, Finder) come with a request to activate the
+                // app that macOS may not honour, such as while the user is typing in a terminal.
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            request.completionHandler(document, alreadyOpen, error)
+        }
+    }
+
+    /// While the session is restored on launch (non-nil), documents shown meanwhile, in the order they were shown.
+    var displayedDuringRestore: [NSDocument]?
 
     /// Whether a file may be read: true unless it is a regular file over the warning size and the user declines.
     /// The size comes from stat (following symlinks), never from a URL's cached resource values, which can be stale
@@ -477,6 +634,16 @@ struct LineEndingCounts: Equatable {
         return [lf, crlf, cr].filter { $0 > 0 }.count > 1
     }
 
+    /// Counts the line break `unit` ends, if any; a CR is counted as one until an LF after it makes it a CRLF.
+    mutating func add(_ unit: unichar, after previous: unichar) {
+        switch (previous, unit) {
+        case (13, 10): cr -= 1; crlf += 1
+        case (_, 10): lf += 1
+        case (_, 13): cr += 1
+        default: break
+        }
+    }
+
     /// The most common kind (ties go to CRLF, then LF), or nil when there are no line breaks.
     var dominant: LineEnding? {
         guard lf + crlf + cr > 0 else { return nil }
@@ -504,17 +671,22 @@ final class TextDocument: NSDocument {
     /// Asks whether to go ahead with a save that changes more than the user's edits (`saveWarnings`).
     /// Replaceable so tests are not blocked by an alert.
     static var confirmLossySave: (TextDocument, [String], @escaping (Bool) -> Void) -> Void = { document, warnings, completion in
+        let alert = lossySaveAlert(for: document, warnings: warnings)
+        if let window = document.windowForSheet {
+            alert.beginSheetModal(for: window) { completion($0 == .alertFirstButtonReturn) }
+        } else {
+            completion(alert.runModal() == .alertFirstButtonReturn)
+        }
+    }
+
+    static func lossySaveAlert(for document: TextDocument, warnings: [String]) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Saving “\(document.displayName ?? "")” will change more than your edits."
         alert.informativeText = warnings.joined(separator: "\n\n")
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
-        if let window = document.windowForSheet {
-            alert.beginSheetModal(for: window) { completion($0 == .alertFirstButtonReturn) }
-        } else {
-            completion(alert.runModal() == .alertFirstButtonReturn)
-        }
+        return alert
     }
 
     override class var autosavesInPlace: Bool {
@@ -638,11 +810,7 @@ final class TextDocument: NSDocument {
     /// so the file cannot be swapped for something else between the check and the read.
     static func readRegularFile(at url: URL) throws -> Data {
         let descriptor = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else {
-            let code = errno
-            let cocoaCode: CocoaError.Code = code == ENOENT ? .fileReadNoSuchFile : code == EACCES || code == EPERM ? .fileReadNoPermission : .fileReadUnknown
-            throw CocoaError(cocoaCode, userInfo: [NSURLErrorKey: url, NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)])
-        }
+        guard descriptor >= 0 else { throw openError(errno, url: url) }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
@@ -654,31 +822,47 @@ final class TextDocument: NSDocument {
         return try handle.readToEnd() ?? Data()
     }
 
-    override func read(from data: Data, ofType typeName: String) throws {
-        let decoded: (text: String, encoding: String.Encoding)
-        let counts: LineEndingCounts
-        var roundTrips = true
-        if let utf16 = TextDocument.decodeUTF16(data) {
-            decoded = (TextDocument.normalizeLineEndings(utf16.text as NSString), utf16.encoding)
-            counts = TextDocument.lineEndingCounts(utf16.text as NSString)
-        } else {
-            // Every other supported encoding is ASCII-compatible, so line breaks are normalized on the bytes,
-            // in one pass and without an extra copy of the text.
-            let normalized = TextDocument.normalizeLineEndings(bytes: data)
-            decoded = TextDocument.decodeDetectingEncoding(normalized.data, allowUTF16: false)
-            counts = normalized.counts
-            if decoded.encoding != .utf8 {   // valid UTF-8 always round-trips; check the legacy encodings
-                roundTrips = decoded.text.data(using: decoded.encoding) == normalized.data
-            }
-        }
-        let isUTF16 = decoded.encoding == .utf16LittleEndian || decoded.encoding == .utf16BigEndian
-        let binary = !roundTrips || (!isUTF16 && data.withUnsafeBytes { $0.count > 0 && memchr($0.baseAddress, 0, $0.count) != nil })
+    /// The error for a failed open(2), from its errno.
+    static func openError(_ code: Int32, url: URL) -> CocoaError {
+        let cocoaCode: CocoaError.Code = code == ENOENT ? .fileReadNoSuchFile : code == EACCES || code == EPERM ? .fileReadNoPermission : .fileReadUnknown
+        return CocoaError(cocoaCode, userInfo: [NSURLErrorKey: url, NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)])
+    }
 
+    /// A file's contents as the editor shows them: LF line breaks, the detected encoding, the line breaks it had,
+    /// and whether it is binary (NUL bytes outside UTF-16, or a legacy encoding that does not round-trip).
+    struct DecodedFile {
+        let text: String
+        let encoding: String.Encoding
+        let counts: LineEndingCounts
+        let isBinary: Bool
+    }
+
+    static func decodeFile(_ data: Data) -> DecodedFile {
+        if let utf16 = decodeUTF16(data) {
+            return DecodedFile(text: normalizeLineEndings(utf16.text as NSString), encoding: utf16.encoding,
+                               counts: lineEndingCounts(utf16.text as NSString), isBinary: false)
+        }
+        // Every other supported encoding is ASCII-compatible, so line breaks are normalized on the bytes,
+        // in one pass and without an extra copy of the text.
+        let normalized = normalizeLineEndings(bytes: data)
+        let decoded = decodeDetectingEncoding(normalized.data, allowUTF16: false)
+        // Valid UTF-8 always round-trips; check the legacy encodings.
+        let roundTrips = decoded.encoding == .utf8 || decoded.text.data(using: decoded.encoding) == normalized.data
+        return DecodedFile(text: decoded.text, encoding: decoded.encoding, counts: normalized.counts,
+                           isBinary: !roundTrips || containsByte(0, in: data))
+    }
+
+    static func containsByte(_ byte: UInt8, in data: Data) -> Bool {
+        return data.withUnsafeBytes { $0.count > 0 && memchr($0.baseAddress, Int32(byte), $0.count) != nil }
+    }
+
+    override func read(from data: Data, ofType typeName: String) throws {
+        let decoded = TextDocument.decodeFile(data)
         encoding = decoded.encoding
-        isBinary = binary
-        originalData = binary ? data : nil
-        hasMixedLineEndings = counts.isMixed
-        if let dominant = counts.dominant { lineEnding = dominant }   // without line breaks, keep the current one
+        isBinary = decoded.isBinary
+        originalData = decoded.isBinary ? data : nil
+        hasMixedLineEndings = decoded.counts.isMixed
+        if let dominant = decoded.counts.dominant { lineEnding = dominant }   // without line breaks, keep the current one
 
         // Keep the editor's font and color when reloading a file that changed on disk.
         let attributes = textStorage.length > 0 ? textStorage.attributes(at: 0, effectiveRange: nil) : [:]
@@ -720,9 +904,8 @@ final class TextDocument: NSDocument {
     /// Without any CR, the data is returned as is, and only whether it has LFs is counted.
     static func normalizeLineEndings(bytes data: Data) -> (data: Data, counts: LineEndingCounts) {
         var counts = LineEndingCounts()
-        let hasCR = data.withUnsafeBytes { $0.count > 0 && memchr($0.baseAddress, 0x0D, $0.count) != nil }
-        guard hasCR else {
-            counts.lf = data.withUnsafeBytes { $0.count > 0 && memchr($0.baseAddress, 0x0A, $0.count) != nil } ? 1 : 0
+        guard containsByte(0x0D, in: data) else {
+            counts.lf = containsByte(0x0A, in: data) ? 1 : 0
             return (data, counts)
         }
         var output = Data(count: data.count)
@@ -760,22 +943,16 @@ final class TextDocument: NSDocument {
         var counts = LineEndingCounts()
         var buffer = [unichar](repeating: 0, count: min(text.length, 65_536))
         var offset = 0
-        var pendingCR = false
+        var previous: unichar = 0
         while offset < text.length {
             let count = min(buffer.count, text.length - offset)
             text.getCharacters(&buffer, range: NSRange(location: offset, length: count))
-            for index in 0..<count {
-                let unit = buffer[index]
-                if pendingCR {
-                    pendingCR = false
-                    if unit == 10 { counts.crlf += 1; continue }
-                    counts.cr += 1
-                }
-                if unit == 13 { pendingCR = true } else if unit == 10 { counts.lf += 1 }
+            for unit in buffer[0..<count] {
+                counts.add(unit, after: previous)
+                previous = unit
             }
             offset += count
         }
-        if pendingCR { counts.cr += 1 }
         return counts
     }
 
@@ -1116,6 +1293,8 @@ final class EditorPane: NSView {
         let generation: Int
         var position = 0
         var found: [NSRange] = []
+
+        var isFull: Bool { return found.count >= EditorPane.maxMatches }
     }
 
     private var matches: [NSRange] = []
@@ -1323,20 +1502,26 @@ final class EditorPane: NSView {
     private static func advance(_ scan: inout Scan, in text: NSString, until deadline: CFTimeInterval?) -> Bool {
         let length = text.length
         let reach = 4 * (scan.query as NSString).length + 16
-        while scan.position < length && scan.found.count < maxMatches {
+        while scan.position < length && !scan.isFull {
             let windowEnd = min(length, scan.position + max(1, scanWindowLength))
-            let searchEnd = min(length, windowEnd + reach)
-            var start = scan.position
-            while start < searchEnd && scan.found.count < maxMatches {
-                let range = text.range(of: scan.query, options: scan.options, range: NSRange(location: start, length: searchEnd - start))
-                if range.location == NSNotFound || range.length == 0 || range.location >= windowEnd { break }
-                scan.found.append(range)
-                start = NSMaxRange(range)
-            }
-            scan.position = scan.found.count < maxMatches ? max(windowEnd, start) : start
-            if let deadline = deadline, CACurrentMediaTime() >= deadline { break }
+            let start = searchWindow(&scan, in: text, windowEnd: windowEnd, searchEnd: min(length, windowEnd + reach))
+            scan.position = scan.isFull ? start : max(windowEnd, start)
+            if CACurrentMediaTime() >= deadline ?? .infinity { break }
         }
-        return scan.position >= length || scan.found.count >= maxMatches
+        return scan.position >= length || scan.isFull
+    }
+
+    /// Appends the matches that start before `windowEnd`, searching up to `searchEnd`, until the match cap.
+    /// Returns where the next search starts: the end of the last match, or the window's start.
+    private static func searchWindow(_ scan: inout Scan, in text: NSString, windowEnd: Int, searchEnd: Int) -> Int {
+        var start = scan.position
+        while start < searchEnd && !scan.isFull {
+            let range = text.range(of: scan.query, options: scan.options, range: NSRange(location: start, length: searchEnd - start))
+            if range.location == NSNotFound || range.length == 0 || range.location >= windowEnd { break }
+            scan.found.append(range)
+            start = NSMaxRange(range)
+        }
+        return start
     }
 
     private func finishScan(found: [NSRange], complete: Bool) {
@@ -1366,20 +1551,22 @@ final class EditorPane: NSView {
     }
 
     private func updateMatchStatus() {
-        let selection = textView.selectedRange()
-        let index = matches.firstIndex(endingAfter: selection.location)
-        let more = matchesAreComplete ? "" : "+"
         if searchBar.query.isEmpty {
             searchBar.status = ""
         } else if scan != nil {
             searchBar.status = "Searching…"
-        } else if matches.isEmpty {
-            searchBar.status = "No matches"
-        } else if index < matches.count && matches[index] == selection {
-            searchBar.status = "\(index + 1) of \(matches.count)\(more)"
         } else {
-            searchBar.status = matches.count == 1 && matchesAreComplete ? "1 match" : "\(matches.count)\(more) matches"
+            searchBar.status = EditorPane.matchStatus(matches, selection: textView.selectedRange(), complete: matchesAreComplete)
         }
+    }
+
+    /// "No matches", "3 of 12" when the selection is a match, else "12 matches"; a "+" marks an incomplete list.
+    static func matchStatus(_ matches: [NSRange], selection: NSRange, complete: Bool) -> String {
+        guard !matches.isEmpty else { return "No matches" }
+        let more = complete ? "" : "+"
+        let index = matches.firstIndex(endingAfter: selection.location)
+        if index < matches.count && matches[index] == selection { return "\(index + 1) of \(matches.count)\(more)" }
+        return matches.count == 1 && complete ? "1 match" : "\(matches.count)\(more) matches"
     }
 
     private func searchQueryChanged() {
@@ -1405,15 +1592,7 @@ final class EditorPane: NSView {
         let selection = textView.selectedRange()
         let match: NSRange?
         if let matches = navigableMatches {
-            if matches.isEmpty {
-                match = nil
-            } else if forward {
-                let index = matches.firstIndex(endingAfter: NSMaxRange(selection))
-                match = index < matches.count ? matches[index] : matches[0]
-            } else {
-                let index = matches.firstIndex(endingAfter: selection.location) - 1
-                match = index >= 0 ? matches[index] : matches[matches.count - 1]
-            }
+            match = EditorPane.adjacentMatch(in: matches, forward: forward, from: selection)
         } else {
             match = directMatch(forward: forward, from: selection)
         }
@@ -1422,6 +1601,17 @@ final class EditorPane: NSView {
             return
         }
         select(found)
+    }
+
+    /// The match after (or before) the selection in a sorted match list, wrapping around; nil when there are none.
+    static func adjacentMatch(in matches: [NSRange], forward: Bool, from selection: NSRange) -> NSRange? {
+        guard let first = matches.first, let last = matches.last else { return nil }
+        if forward {
+            let index = matches.firstIndex(endingAfter: NSMaxRange(selection))
+            return index < matches.count ? matches[index] : first
+        }
+        let index = matches.firstIndex(endingAfter: selection.location) - 1
+        return index >= 0 ? matches[index] : last
     }
 
     /// The next (or previous) match searched for directly in the text, wrapping around; for when the match list
@@ -1598,6 +1788,19 @@ extension EditorPane: NSTextViewDelegate {
 }
 
 // MARK: - Custom Views
+
+extension Array where Element == Int {
+    /// Index of the last element at or before `value`, in a sorted array whose first element is at or before it
+    /// (0 when none is).
+    func lastIndex(atOrBefore value: Int) -> Int {
+        var low = 0, high = count - 1
+        while low < high {
+            let mid = (low + high + 1) / 2
+            if self[mid] <= value { low = mid } else { high = mid - 1 }
+        }
+        return low
+    }
+}
 
 extension Array where Element == NSRange {
     /// Index of the first range ending after location, for sorted, non-overlapping ranges.
@@ -2120,32 +2323,28 @@ final class LineNumberRuler: NSRulerView {
               let textContainer = textView.textContainer, let scrollView = scrollView else { return }
         refreshLineStarts()
 
-        let length = textView.textStorage?.length ?? 0
         let origin = textView.textContainerOrigin
         let visibleRect = scrollView.contentView.bounds.offsetBy(dx: -origin.x, dy: -origin.y)
         let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
         let visibleChars = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+        let first = lineStarts.lastIndex(atOrBefore: visibleChars.location)
+        let last = lineStarts.lastIndex(atOrBefore: NSMaxRange(visibleChars))
+        for line in first...last {
+            drawLabel(forLine: line, in: textView, layoutManager: layoutManager)
+        }
+    }
+
+    private func drawLabel(forLine line: Int, in textView: NSTextView, layoutManager: NSLayoutManager) {
+        let start = lineStarts[line]
+        let fragment = start < textView.textStorage?.length ?? 0
+            ? layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: start), effectiveRange: nil)
+            : layoutManager.extraLineFragmentRect
+        guard !fragment.isEmpty else { return }
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: dimmedTextColor]
-
-        // Binary search for the first line starting at or before the top of the visible text.
-        var low = 0, high = lineStarts.count - 1
-        while low < high {
-            let mid = (low + high + 1) / 2
-            if lineStarts[mid] <= visibleChars.location { low = mid } else { high = mid - 1 }
-        }
-
-        for line in low..<lineStarts.count {
-            let start = lineStarts[line]
-            if start > NSMaxRange(visibleChars) { break }
-            let fragment = start < length
-                ? layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: start), effectiveRange: nil)
-                : layoutManager.extraLineFragmentRect
-            if fragment.isEmpty { continue }
-            let y = convert(NSPoint(x: 0, y: fragment.minY + origin.y), from: textView).y
-            let label = "\(line + 1)" as NSString
-            let size = label.size(withAttributes: attributes)
-            label.draw(at: NSPoint(x: ruleThickness - size.width - 8, y: y + (fragment.height - size.height) / 2), withAttributes: attributes)
-        }
+        let y = convert(NSPoint(x: 0, y: fragment.minY + textView.textContainerOrigin.y), from: textView).y
+        let label = "\(line + 1)" as NSString
+        let size = label.size(withAttributes: attributes)
+        label.draw(at: NSPoint(x: ruleThickness - size.width - 8, y: y + (fragment.height - size.height) / 2), withAttributes: attributes)
     }
 }
 

@@ -130,6 +130,18 @@ Appearance (System / Light / Dark), default line endings, default word wrap, res
 2. Move `Notepad.app` to your `/Applications` directory.
 3. Open the application.
 
+### Open Files from the Terminal
+
+Choose **Notepad › Install Command Line Tool…** once. It installs the `notepad` command in `/usr/local/bin`, asking for an administrator password only if that folder is not writable. Then:
+
+```bash
+notepad notes.txt todo.md ~/.zshrc
+```
+
+Files open as tabs in the order given, and the last one becomes the active tab. Files that do not exist yet are created empty. Without arguments, `notepad` brings Notepad to the front. The command finds the app by its bundle identifier, so it keeps working if the app is moved or updated.
+
+From a clone of this repository, `make cli` installs the same command (`make cli CLI_DIR=~/.local/bin` for another folder on your `PATH`).
+
 ---
 
 ## Building from Source

@@ -102,6 +102,9 @@ struct TestMain {
         print("\n--- Custom Views, TabBar, Ruler & Layout Suite ---")
         CustomViewsTests.run(testRunner: runTest)
 
+        print("\n--- Command Line Tool Suite ---")
+        CommandLineToolTests.run(testRunner: runTest)
+
         print("\n--- AppDelegate, Menus & Settings Window Suite ---")
         AppDelegateAndSettingsTests.run(testRunner: runTest)
 

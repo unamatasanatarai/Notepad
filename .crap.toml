@@ -1,0 +1,36 @@
+# CRAP score settings for `crap` (https://testing.googleblog.com/2011/02/this-code-is-crap.html).
+# Paths are relative to this file.
+# Written by `crap init` for a Swift package (SwiftPM).
+
+# Everything crap reads and writes goes in .crap/; only .crap/baseline.json belongs in git
+# (crap writes a .crap/.gitignore that says so).
+
+# Shown in the report title; defaults to this directory's name.
+# name = "MyApp"
+
+# Only functions in files under these directories are scored; empty = every file in the project.
+source_roots = ["Sources"]
+
+# Coverage data; the format is detected:
+#   Swift:  llvm-cov export (`xcrun llvm-cov export -format=text ... > .crap/coverage.json`)
+#   Python: coverage.py JSON (`coverage run --branch -m pytest; coverage json -o .crap/coverage.json`)
+export_json = ".crap/coverage.json"
+
+# Shell command that (re)creates export_json, run in this directory when it is missing or with --recompute.
+# The package has no SwiftPM test target; scripts/test.sh builds and runs the suite, instrumented when COVERAGE=1.
+coverage_command = "COVERAGE=1 ./scripts/test.sh"
+
+# A function fails when its CRAP score is above this. Unset, it is 8 for Swift and 6 for Python
+# (Swift counts more decision points: guard, ??, each clause of `if let a, let b`).
+# The original article used 30.
+threshold = 8
+
+# Baseline that `crap check` compares against (`crap baseline` writes it, plus an .html next to it).
+# Commit this file.
+baseline = ".crap/baseline.json"
+
+# Where `crap check` and `crap report` write report.json and report.html.
+report_dir = ".crap"
+
+# Swift only: also score compiler-generated implicit closures (&&, ||, ??, autoclosures) on their own.
+include_implicit = false

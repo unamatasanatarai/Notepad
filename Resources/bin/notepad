@@ -1,0 +1,46 @@
+#!/bin/bash
+# notepad: the Notepad terminal command. Installed by Notepad > Install Command Line Tool… (or `make cli`).
+# Opens files in Notepad as tabs, in the order given; the last one becomes the active tab.
+#   notepad [file ...]
+# Files that do not exist yet are created empty. With no files, Notepad is just brought to the front.
+# This file is a template shipped in Notepad.app: the installer fills in the bundle identifier below and writes a
+# standalone copy, which macOS does not tie to the app's download quarantine. Works with the macOS system bash (3.2).
+
+set -euo pipefail
+
+bundle_id="@BUNDLE_ID@"
+if [[ "$bundle_id" == *@* ]]; then
+    printf '%s\n' "notepad: not installed; use Notepad > Install Command Line Tool…" >&2
+    exit 1
+fi
+
+usage() {
+    printf '%s\n' "Usage: notepad [file ...]" \
+        "Opens the files in Notepad, in order; the last one is the active tab. Missing files are created empty."
+}
+
+paths=()
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+    esac
+    # Absolute paths, so a name starting with "-" is never taken as an option of `open`.
+    [[ "$arg" == /* ]] && path="$arg" || path="${PWD}/${arg}"
+    if [[ -d "$path" ]]; then
+        printf '%s\n' "notepad: ${arg} is a directory" >&2
+        exit 1
+    fi
+    if [[ ! -e "$path" ]]; then
+        if ! : >"$path"; then
+            printf '%s\n' "notepad: cannot create ${arg}" >&2
+            exit 1
+        fi
+    fi
+    paths+=("$path")
+done
+
+# One `open` call: AppKit delivers the files together, in order. ${paths[@]+...} keeps bash 3.2 `set -u` happy when empty.
+if ! open -b "$bundle_id" ${paths[@]+"${paths[@]}"}; then
+    printf '%s\n' "notepad: cannot open Notepad (${bundle_id}); is the app still installed?" >&2
+    exit 1
+fi

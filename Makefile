@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help setup build run kill test dmg icons release revoke clean
+.PHONY: help setup build run kill test dmg icons cli release revoke clean
 
 APP_NAME  ?= $(shell bash -c 'source ./scripts/config.sh && echo "$$APP_NAME"')
 BUNDLE_ID ?= $(shell bash -c 'source ./scripts/config.sh && echo "$$BUNDLE_ID"')
@@ -39,6 +39,15 @@ test:
 ## dmg: Build styled DMG distribution package
 dmg:
 	@./scripts/build_dmg.sh
+
+## cli: Install the `notepad` terminal command into CLI_DIR (default /usr/local/bin), like Notepad > Install Command Line Tool…
+CLI_DIR ?= /usr/local/bin
+cli:
+	@mkdir -p "$(CLI_DIR)"
+	@sed 's/@BUNDLE_ID@/$(BUNDLE_ID)/' Resources/bin/notepad >"$(CLI_DIR)/.notepad.tmp"
+	@chmod 755 "$(CLI_DIR)/.notepad.tmp"
+	@mv -f "$(CLI_DIR)/.notepad.tmp" "$(CLI_DIR)/notepad"
+	@echo "✅ $(CLI_DIR)/notepad opens files in $(BUNDLE_ID)"
 
 ## icons: Generate high-resolution minimalist app icon set and compile AppIcon.icns
 icons:
